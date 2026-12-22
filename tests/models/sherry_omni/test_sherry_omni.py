@@ -56,6 +56,8 @@ def test_snapshot_keys():
     devices = expand_device_map(model.single_device_map("cuda:0"), list(model.state_dict()))
     assert all(device == ("cpu" if ".ngram_embedding." in k else "cuda:0") for k, device in devices.items())
     processor = AutoProcessor.from_pretrained(root)
+    assert processor.tokenizer.eos_token_id in model.generation_config.eos_token_id
+    assert processor.tokenizer.pad_token_id == model.generation_config.pad_token_id
     prompt = processor.tokenizer.encode("<|im_start|>user\nHola<|im_end|>\n<|im_start|>assistant\n<think>")
     answer = processor.tokenizer.encode("private</think>Hola desde Jerez.<|im_end|>")
     ids, start = processor.speech_ids(prompt, answer)
