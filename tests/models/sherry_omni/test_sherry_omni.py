@@ -56,6 +56,8 @@ def test_snapshot_keys():
     devices = expand_device_map(model.single_device_map("cuda:0"), list(model.state_dict()))
     assert all(device == ("cpu" if ".ngram_embedding." in k else "cuda:0") for k, device in devices.items())
     processor = AutoProcessor.from_pretrained(root)
+    with pytest.raises(ValueError, match="Unknown speaker"):
+        model.generate(input_ids=torch.tensor([[1]]), processor=processor, return_audio=True, speaker="unknown")
     assert processor.tokenizer.eos_token_id in model.generation_config.eos_token_id
     assert processor.tokenizer.pad_token_id == model.generation_config.pad_token_id
     prompt = processor.tokenizer.encode("<|im_start|>user\nHola<|im_end|>\n<|im_start|>assistant\n<think>")
@@ -125,9 +127,16 @@ def test_cached_acoustic_generation(tmp_path):
     }
     model.save_pretrained(tmp_path)
     restored = AutoModelForMultimodalLM.from_pretrained(tmp_path)
-    prefill = model(input_ids=ids, **audio, use_cache=True)
+    ple_ids = []
+    with model.model.layers[0].ple.register_forward_pre_hook(lambda module, args: ple_ids.append(args[1].clone())):
+        prefill = model(input_ids=ids, **audio, use_cache=True)
+    torch.testing.assert_close(ple_ids[0], ids)
+    assert prefill.cache.get_seq_length() == ids.shape[1]
     assert torch.isfinite(prefill.logits).all()
     torch.testing.assert_close(restored(input_ids=ids, **audio).logits, prefill.logits)
     out = restored.generate(input_ids=ids, **audio, max_new_tokens=2, min_new_tokens=2, do_sample=False)
     assert out.shape == (1, 6)
     assert out[0, 4] == prefill.logits[0, -1, :63].argmax()
+    cached = model(input_ids=ids.new_tensor([[7]]), cache=prefill.cache, use_cache=True)
+    full = model(input_ids=torch.cat([ids, ids.new_tensor([[7]])], dim=1), **audio, use_cache=False)
+    torch.testing.assert_close(cached.logits[:, -1], full.logits[:, -1], atol=1e-5, rtol=1e-4)
