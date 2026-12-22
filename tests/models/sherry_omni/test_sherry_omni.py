@@ -1,0 +1,131 @@
+import os
+
+import numpy as np
+import pytest
+import torch
+
+from transformers import AutoConfig, AutoModelForMultimodalLM, AutoProcessor
+
+
+def test_nested_config(tmp_path):
+    config = AutoConfig.for_model("sherry_omni", thinker_config={"hidden_size": 2048})
+    config.save_pretrained(tmp_path)
+    restored = AutoConfig.from_pretrained(tmp_path)
+    assert restored.get_text_config().model_type == "qwen4_exp_text"
+    assert restored.get_text_config().hidden_size == 2048
+    assert restored.acoustic_config.model_type == "cohere_asr_v2_encoder"
+
+
+@pytest.mark.skipif(not os.getenv("SHERRY_TEST_SNAPSHOT"), reason="requires S320 snapshot")
+def test_audio_history():
+    processor = AutoProcessor.from_pretrained(os.environ["SHERRY_TEST_SNAPSHOT"], local_files_only=True)
+    waves = [np.zeros(n, dtype=np.float32) for n in (16000, 32000)]
+    inputs = processor(text="a<|audio_pad|>b<|audio_pad|>c", audio=waves, return_tensors="pt")
+    assert inputs.audio_lengths.tolist() == [7, 13]
+    assert inputs.input_ids[0].tolist().count(248076) == 20
+    with pytest.raises(ValueError, match="placeholder"):
+        processor(text="a<|audio_pad|>", audio=waves)
+
+
+@pytest.mark.skipif(not os.getenv("SHERRY_TEST_SNAPSHOT"), reason="requires S320 snapshot")
+def test_snapshot_keys():
+    import json
+    from pathlib import Path
+
+    root = Path(os.environ["SHERRY_TEST_SNAPSHOT"])
+    config = AutoConfig.from_pretrained(root)
+    with torch.device("meta"):
+        model = AutoModelForMultimodalLM.from_config(config)
+    index = json.loads((root / "model.safetensors.index.json").read_text())["weight_map"]
+    from transformers.conversion_mapping import get_model_conversion_mapping
+
+    conversions = get_model_conversion_mapping(model)
+    assert not any("ngram_embedding" in str(c.source_patterns) for c in conversions)
+    assert any("mlp.experts.*.gate_proj.weight" in c.source_patterns for c in conversions)
+    expected = set(model.state_dict())
+    # Talker weights use individual HF experts on disk, fused banks in memory.
+    for layer in range(config.talker_config.text_config.num_hidden_layers):
+        prefix = f"talker.model.layers.{layer}.mlp.experts."
+        expected.remove(prefix + "gate_up_proj")
+        expected.remove(prefix + "down_proj")
+        for i in range(config.talker_config.text_config.num_experts):
+            expected.update(prefix + f"{i}.{proj}_proj.weight" for proj in ("gate", "up", "down"))
+    assert expected == set(index)
+    from transformers.integrations.accelerate import expand_device_map
+
+    devices = expand_device_map(model.single_device_map("cuda:0"), list(model.state_dict()))
+    assert all(device == ("cpu" if ".ngram_embedding." in k else "cuda:0") for k, device in devices.items())
+    processor = AutoProcessor.from_pretrained(root)
+    prompt = processor.tokenizer.encode("<|im_start|>user\nHola<|im_end|>\n<|im_start|>assistant\n<think>")
+    answer = processor.tokenizer.encode("private</think>Hola desde Jerez.<|im_end|>")
+    ids, start = processor.speech_ids(prompt, answer)
+    assert processor.speech_tokenizer.decode(ids[start + 3 :]) == "Hola desde Jerez."
+    with pytest.raises(ValueError, match="reasoning"):
+        processor.speech_ids(prompt, processor.tokenizer.encode("secret"))
+
+
+@torch.no_grad()
+def test_cached_acoustic_generation(tmp_path):
+    config = AutoConfig.for_model(
+        "sherry_omni",
+        audio_token_id=37,
+        enable_audio_output=False,
+        thinker_config={
+            "hidden_size": 32,
+            "vocab_size": 64,
+            "num_hidden_layers": 2,
+            "layer_types": ["linear_attention", "indexed_attention"],
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "indexer_n_heads": 2,
+            "indexer_kv_heads": 1,
+            "indexer_head_dim": 8,
+            "indexer_budget": 4,
+            "indexer_compress_ratio": 2,
+            "head_dim": 16,
+            "linear_conv_kernel_dim": 2,
+            "linear_key_head_dim": 16,
+            "linear_value_head_dim": 16,
+            "linear_num_key_heads": 2,
+            "linear_num_value_heads": 2,
+            "hc_count": 2,
+            "hc_lowrank": 8,
+            "ple_layer_ids": [1],
+            "ple_embed_dim": 16,
+            "ple_conv_kernel_size": 2,
+            "ngram_size": 3,
+            "heads_per_ngram": 2,
+            "ngram_vocab_size_base": 31,
+            "make_ngram_vocab_size_divisible_by": 8,
+            "split_ngram_parts": 4,
+            "moe_intermediate_size": 8,
+            "shared_expert_intermediate_size": 8,
+            "num_experts": 4,
+            "num_experts_per_tok": 2,
+            "pad_token_id": 0,
+            "eos_token_id": 63,
+            "rope_parameters": {"rope_type": "default", "partial_rotary_factor": 0.5, "mrope_section": [1, 1, 2]},
+        },
+        acoustic_config={
+            "hidden_size": 32,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+            "intermediate_size": 64,
+            "subsampling_conv_channels": 4,
+        },
+    )
+    model = AutoModelForMultimodalLM.from_config(config).eval()
+    ids = torch.tensor([[2, 37, 37, 6]])
+    audio = {
+        "audio_features": torch.randn(1, 32, 128),
+        "audio_mask": torch.ones(1, 32, dtype=torch.long),
+        "audio_lengths": torch.tensor([2]),
+    }
+    model.save_pretrained(tmp_path)
+    restored = AutoModelForMultimodalLM.from_pretrained(tmp_path)
+    prefill = model(input_ids=ids, **audio, use_cache=True)
+    assert torch.isfinite(prefill.logits).all()
+    torch.testing.assert_close(restored(input_ids=ids, **audio).logits, prefill.logits)
+    out = restored.generate(input_ids=ids, **audio, max_new_tokens=2, min_new_tokens=2, do_sample=False)
+    assert out.shape == (1, 6)
+    assert out[0, 4] == prefill.logits[0, -1, :63].argmax()
