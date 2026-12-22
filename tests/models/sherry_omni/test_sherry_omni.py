@@ -28,7 +28,7 @@ def test_audio_history():
 
 
 @pytest.mark.skipif(not os.getenv("SHERRY_TEST_SNAPSHOT"), reason="requires S320 snapshot")
-def test_snapshot_keys():
+def test_snapshot_keys(tmp_path):
     import json
     from pathlib import Path
 
@@ -64,8 +64,33 @@ def test_snapshot_keys():
     answer = processor.tokenizer.encode("private</think>Hola desde Jerez.<|im_end|>")
     ids, start = processor.speech_ids(prompt, answer)
     assert processor.speech_tokenizer.decode(ids[start + 3 :]) == "Hola desde Jerez."
-    with pytest.raises(ValueError, match="reasoning"):
-        processor.speech_ids(prompt, processor.tokenizer.encode("secret"))
+    assert processor.speech_ids(prompt, processor.tokenizer.encode("secret")) == ([], 0)
+    processor.save_pretrained(tmp_path)
+    saved = AutoProcessor.from_pretrained(tmp_path, local_files_only=True)
+    assert saved.speech_ids(prompt, answer) == (ids, start)
+    long_prompt = processor.tokenizer.encode(
+        "<|im_start|>user\n" + " Hola" * 9000 + "<|im_end|>\n<|im_start|>assistant\n<think>"
+    )
+    assert processor.speech_ids(long_prompt, answer)[1] + 9 <= 4096
+    # Streaming S320 commits unspaced runs in groups of eight characters.
+    thai = "ภาษาไทยไม่มีช่องว่างระหว่างคำ"
+    ids, start = processor.speech_ids(prompt, processor.tokenizer.encode("private</think>" + thai))
+    expected = []
+    for i in range(0, len(thai), 8):
+        expected.extend(processor.speech_tokenizer.encode(thai[i : i + 8], add_special_tokens=False))
+    assert ids[start + 3 :] == expected
+
+
+def test_speech_tokenizer_roundtrip(tmp_path):
+    from transformers import CohereAsrFeatureExtractor, Qwen2Tokenizer, SherryOmniProcessor
+
+    text = Qwen2Tokenizer(vocab={"a": 0, "b": 1}, merges=[])
+    voice = Qwen2Tokenizer(vocab={"b": 0, "a": 1}, merges=[])
+    processor = SherryOmniProcessor(CohereAsrFeatureExtractor(), text, speech_tokenizer=voice)
+    processor.save_pretrained(tmp_path)
+    restored = AutoProcessor.from_pretrained(tmp_path, local_files_only=True)
+    assert restored.speech_tokenizer.encode("ab") == [1, 0]
+    assert restored.tokenizer.encode("ab") == [0, 1]
 
 
 @torch.no_grad()
@@ -140,3 +165,26 @@ def test_cached_acoustic_generation(tmp_path):
     cached = model(input_ids=ids.new_tensor([[7]]), cache=prefill.cache, use_cache=True)
     full = model(input_ids=torch.cat([ids, ids.new_tensor([[7]])], dim=1), **audio, use_cache=False)
     torch.testing.assert_close(cached.logits[:, -1], full.logits[:, -1], atol=1e-5, rtol=1e-4)
+    # A second audio turn must consume the new clip even with a nonempty cache.
+    prefix = ids.new_tensor([[2, 4, 5]])
+    suffix = ids[:, 1:]
+    combined = torch.cat([prefix, suffix], dim=1)
+    expected = model(input_ids=combined, **audio, use_cache=False)
+    history = model(input_ids=prefix, use_cache=True).cache
+    actual = model(input_ids=suffix, **audio, cache=history, use_cache=True)
+    torch.testing.assert_close(actual.logits, expected.logits[:, -3:], atol=1e-5, rtol=1e-4)
+    with model.encoder.register_forward_pre_hook(lambda module, args: calls.append(args[0].size(0))):
+        calls = []
+        history = model(input_ids=ids, **audio, use_cache=True).cache
+        both = {k: torch.cat([v, v], dim=0) for k, v in audio.items()}
+        turn = torch.cat([ids, suffix], dim=1)
+        model.generate(
+            input_ids=turn,
+            attention_mask=torch.ones_like(turn),
+            cache=history,
+            **both,
+            max_new_tokens=2,
+            min_new_tokens=2,
+            do_sample=False,
+        )
+    assert calls == [1, 1]

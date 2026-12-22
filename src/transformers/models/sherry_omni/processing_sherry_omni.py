@@ -5,27 +5,20 @@ import numpy as np
 
 from ...feature_extraction_utils import BatchFeature
 from ...processing_utils import ProcessorMixin
-from ..qwen2.tokenization_qwen2 import Qwen2Tokenizer
+
+
+_SPEECH_BOUNDARY = re.compile(r"[，。！？、；]|[\u3040-\u30ff\u3400-\u9fff\u0e00-\u0e7f]{8}")
 
 
 class SherryOmniProcessor(ProcessorMixin):
     """Expand each audio marker to the number of paired FastConformer frames."""
 
-    def __init__(self, feature_extractor, tokenizer, chat_template=None):
-        super().__init__(feature_extractor, tokenizer, chat_template=chat_template)
+    def __init__(self, feature_extractor, tokenizer, speech_tokenizer, chat_template=None):
+        super().__init__(feature_extractor, tokenizer, speech_tokenizer, chat_template=chat_template)
         self.audio_token = "<|audio_pad|>"
         self.audio_token_id = tokenizer.convert_tokens_to_ids(self.audio_token)
 
-    @classmethod
-    def from_pretrained(cls, pretrained_model_name_or_path, **kwargs):
-        processor = super().from_pretrained(pretrained_model_name_or_path, **kwargs)
-        options = {k: kwargs[k] for k in ("revision", "token", "local_files_only", "cache_dir") if k in kwargs}
-        processor.speech_tokenizer = Qwen2Tokenizer.from_pretrained(
-            pretrained_model_name_or_path, subfolder="speech_tokenizer", **options
-        )
-        return processor
-
-    def speech_ids(self, prompt_ids, answer_ids):
+    def speech_ids(self, prompt_ids, answer_ids, max_prefill=4096):
         """Retokenize the final user turn and visible answer in the speech vocabulary."""
         prompt = self.tokenizer.decode(prompt_ids, skip_special_tokens=False)
         answer = self.tokenizer.decode(answer_ids, skip_special_tokens=False)
@@ -33,15 +26,32 @@ class SherryOmniProcessor(ProcessorMixin):
         if prompt.rstrip().endswith("<think>") or answer.startswith("<think>"):
             _, end, answer = answer.partition("</think>")
             if not end:
-                raise ValueError("Unclosed reasoning block")
-        if not answer.strip() or any(tag in answer for tag in ("<think>", "</think>", "<|")):
+                return [], 0
+        if not answer.strip():
+            return [], 0
+        if any(tag in answer for tag in ("<think>", "</think>", "<|")):
             raise ValueError("No safe visible answer after reasoning")
         question = prompt.rpartition("<|im_start|>user\n")[2].partition("<|im_end|>")[0]
         if "<|" in question:
             question = ""
-        user = self.speech_tokenizer.encode(f"<|im_start|>user\n{question}<|im_end|>\n", add_special_tokens=False)
+        # Reserve nine assistant rows (including the speaker) and both user delimiters.
+        head = self.speech_tokenizer.encode("<|im_start|>user\n", add_special_tokens=False)
+        tail = self.speech_tokenizer.encode("<|im_end|>\n", add_special_tokens=False)
+        budget = max_prefill - len(head) - len(tail) - 9
+        if budget < 0:
+            raise ValueError("Insufficient Talker context for speech controls")
+        context = self.speech_tokenizer.encode(question, add_special_tokens=False)
+        user = head + context[max(0, len(context) - budget) :] + tail
         assistant = self.speech_tokenizer.encode("<|im_start|>assistant\n", add_special_tokens=False)
-        visible = self.speech_tokenizer.encode(" ".join(answer.split()), add_special_tokens=False)
+        # Match the streaming Talker's stable BPE boundaries for unspaced scripts.
+        text = " ".join(answer.split())
+        visible = []
+        start = 0
+        for boundary in _SPEECH_BOUNDARY.finditer(text):
+            visible.extend(self.speech_tokenizer.encode(text[start : boundary.end()], add_special_tokens=False))
+            start = boundary.end()
+        if start < len(text):
+            visible.extend(self.speech_tokenizer.encode(text[start:], add_special_tokens=False))
         return user + assistant + visible, len(user)
 
     @property
@@ -60,9 +70,9 @@ class SherryOmniProcessor(ProcessorMixin):
         data = {}
         if waves:
             if sampling_rate != 16000 or any(
-                np.ndim(x) != 1 or not 0 < len(x) <= 480000 or not np.isfinite(x).all() for x in waves
+                np.ndim(x) != 1 or not 320 <= len(x) <= 480000 or not np.isfinite(x).all() for x in waves
             ):
-                raise ValueError("Expected finite mono audio at 16 kHz, up to 30 seconds per clip")
+                raise ValueError("Expected finite mono audio at 16 kHz, 20 ms to 30 seconds per clip")
             features = self.feature_extractor(waves, sampling_rate=sampling_rate, return_tensors="np")
             lengths = (features.attention_mask.sum(-1) + 15) // 16
             sizes = iter(lengths)

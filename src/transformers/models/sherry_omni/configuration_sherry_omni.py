@@ -28,6 +28,11 @@ class SherryOmniConfig(PreTrainedConfig):
     eos_token_id: int | list[int] | None = None
     pad_token_id: int | None = None
     chat_end_token_id: int = 248046
+    speech_context_length: int = 8192
+    speech_vocab_size: int = 152064
+    projector_hidden_size: int = 1536
+    projector_scale: float = 0.0115
+    acoustic_adapter_rank: int = 8
 
     def __post_init__(self, **kwargs):
         super().__post_init__(**kwargs)

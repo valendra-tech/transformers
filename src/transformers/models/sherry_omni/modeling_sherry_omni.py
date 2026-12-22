@@ -43,25 +43,28 @@ class SherryOmniNgrams(nn.Module):
 
 
 class SherryOmniProjection(nn.Module):
-    def __init__(self, base):
+    def __init__(self, base, rank):
         super().__init__()
         self.base = base
-        self.a = nn.Linear(base.in_features, 8, bias=False, dtype=torch.float32)
-        self.b = nn.Linear(8, base.out_features, bias=False, dtype=torch.float32)
+        self.a = nn.Linear(base.in_features, rank, bias=False, dtype=torch.float32)
+        self.b = nn.Linear(rank, base.out_features, bias=False, dtype=torch.float32)
 
     def forward(self, x):
         return self.base(x) + (2 * self.b(self.a(x.float()))).to(x.dtype)
 
 
 class SherryOmniProjector(nn.Module):
-    def __init__(self, width, output_size):
+    def __init__(self, config):
         super().__init__()
+        width, output_size = config.acoustic_config.hidden_size, config.thinker_config.hidden_size
+        inner = config.projector_hidden_size
+        self.scale = config.projector_scale
         self.project = nn.ModuleList(
             [
                 nn.RMSNorm(2 * width, eps=1e-6, dtype=torch.float32),
-                nn.Linear(2 * width, 3072, bias=False, dtype=torch.float32),
-                nn.RMSNorm(1536, eps=1e-6, dtype=torch.float32),
-                nn.Linear(1536, output_size, bias=False, dtype=torch.float32),
+                nn.Linear(2 * width, 2 * inner, bias=False, dtype=torch.float32),
+                nn.RMSNorm(inner, eps=1e-6, dtype=torch.float32),
+                nn.Linear(inner, output_size, bias=False, dtype=torch.float32),
                 nn.RMSNorm(output_size, eps=1e-6, dtype=torch.float32),
             ]
         )
@@ -71,7 +74,7 @@ class SherryOmniProjector(nn.Module):
         pairs = F.pad(frames.float(), (0, 0, 0, frames.size(0) % 2)).reshape(-1, 2 * frames.size(-1))
         norm, up, mid, down, out = self.project
         gate, value = up(norm(pairs)).chunk(2, dim=-1)
-        return out(down(mid(F.silu(gate) * value))) * 0.0115
+        return out(down(mid(F.silu(gate) * value))) * self.scale
 
 
 class SherryOmniForConditionalGeneration(PreTrainedModel, GenerationMixin):
@@ -116,13 +119,56 @@ class SherryOmniForConditionalGeneration(PreTrainedModel, GenerationMixin):
         self.encoder = CohereAsrV2Encoder(config.acoustic_config)
         for layer in self.encoder.layers:
             for name in ("q_proj", "k_proj", "v_proj", "o_proj"):
-                setattr(layer.self_attn, name, SherryOmniProjection(getattr(layer.self_attn, name)))
-        self.projector = SherryOmniProjector(config.acoustic_config.hidden_size, text.hidden_size)
+                setattr(
+                    layer.self_attn,
+                    name,
+                    SherryOmniProjection(getattr(layer.self_attn, name), config.acoustic_adapter_rank),
+                )
+        self.projector = SherryOmniProjector(config)
         if config.enable_audio_output:
-            self.speech_embedding = nn.Embedding(152064, text.hidden_size)
+            self.speech_embedding = nn.Embedding(config.speech_vocab_size, text.hidden_size)
             self.talker = Qwen3OmniMoeTalkerForConditionalGeneration._from_config(config.talker_config)
             self.code2wav = Qwen3OmniMoeCode2Wav._from_config(config.code2wav_config)
         self.post_init()
+
+    def prepare_inputs_for_generation(self, input_ids, is_first_iteration=False, **kwargs):
+        inputs = super().prepare_inputs_for_generation(input_ids, is_first_iteration=is_first_iteration, **kwargs)
+        if "audio_features" not in inputs:
+            return inputs
+        keys = ("audio_features", "audio_mask", "audio_lengths")
+        if not is_first_iteration and kwargs.get("use_cache", True):
+            for key in keys:
+                inputs.pop(key, None)
+            return inputs
+        # Generation may have sliced a cached prefix from a complete conversation.
+        # Skip whole clips per row, retaining row-major order across a padded batch.
+        cut = input_ids.shape[1] - inputs["input_ids"].shape[1]
+        if cut > 0:
+            spans = input_ids.eq(self.config.audio_token_id)
+            counts = spans.sum(1).tolist()
+            lengths = inputs["audio_lengths"].tolist()
+            if sum(counts) == sum(lengths):
+                keep = []
+                index = 0
+                for total, cached in zip(counts, spans[:, :cut].sum(1).tolist(), strict=True):
+                    offset = 0
+                    while offset < total:
+                        if index >= len(lengths) or lengths[index] <= 0:
+                            raise ValueError("Invalid audio lengths")
+                        if offset >= cached:
+                            keep.append(index)
+                        elif offset + lengths[index] > cached:
+                            raise ValueError("Cache ends inside an audio clip")
+                        offset += lengths[index]
+                        index += 1
+                    if offset != total:
+                        raise ValueError("Audio clip crosses a batch boundary")
+                for key in keys:
+                    if keep:
+                        inputs[key] = inputs[key][keep]
+                    else:
+                        inputs.pop(key)
+        return inputs
 
     def forward(
         self,
@@ -137,7 +183,7 @@ class SherryOmniForConditionalGeneration(PreTrainedModel, GenerationMixin):
         **kwargs,
     ):
         inputs = {"input_ids": input_ids}
-        if audio_features is not None and (cache is None or cache.get_seq_length() == 0):
+        if audio_features is not None:
             encoded = self.encoder(audio_features.to(self.encoder.dtype), attention_mask=audio_mask)
             clips = [
                 self.projector(x[m.bool()])
@@ -170,7 +216,13 @@ class SherryOmniForConditionalGeneration(PreTrainedModel, GenerationMixin):
         sequences = getattr(result, "sequences", result)
         if sequences.size(0) != 1:
             raise ValueError("Speech generation requires one returned sequence")
-        ids, start = processor.speech_ids(input_ids[0], sequences[0, input_ids.size(1) :])
+        ids, start = processor.speech_ids(
+            input_ids[0],
+            sequences[0, input_ids.size(1) :],
+            max_prefill=cfg.speech_context_length - talker_max_new_tokens,
+        )
+        if not ids:
+            return sequences, torch.empty((1, 1, 0), device=input_ids.device, dtype=torch.float32)
         ids = input_ids.new_tensor([ids])
         embeds = self.speech_embedding(ids)
         controls = ids.new_tensor([[cfg.tts_bos_token_id, cfg.tts_eos_token_id, cfg.tts_pad_token_id]])

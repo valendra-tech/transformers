@@ -39,10 +39,27 @@ print(processor.tokenizer.decode(ids[0, inputs.input_ids.shape[1]:], skip_specia
 
 For audio input, put `{"type": "audio"}` in the message's content list
 and pass `audio=[waveform_16khz]` when calling the processor. Supply one
-finite mono array per marker, in conversation order, up to 30 seconds each.
+finite mono array per marker, in conversation order, 20 ms to 30 seconds each.
 The output waveform is sampled at 24 kHz. Speech output supports one
 conversation at a time and uses Dave by default. Other speakers are Alba,
 Bruno, Clara, Mateo and Piper. Omit `return_audio` for text generation.
+
+The S320 validation run used one 96 GB GPU (about 76.2 GiB allocated for
+the loaded model) and 128 host n-gram shards (about 38.2 GiB before runtime
+overhead). Install PyTorch, Accelerate and the audio dependencies of this
+Transformers build. For offline use, set `HF_HUB_OFFLINE=1` and point
+`path` to the extracted snapshot, including `speech_tokenizer/`.
+`processor.save_pretrained()` saves both tokenizers.
+
+For cached turns, pass a cache for an exact prefix ending outside an audio
+clip, plus the complete processed conversation and its attention mask.
+Only uncached clips are encoded. Alternatively, pass just the suffix with
+its new clips and an attention mask covering the full sequence.
+
+The speech prompt uses only the last user turn and the visible answer.
+It retains the end of long user messages to leave room for speech generation.
+If generation stops inside reasoning, `return_audio=True` returns an empty
+waveform. The returned token sequence still contains the original model output.
 
 ## SherryOmniConfig
 
