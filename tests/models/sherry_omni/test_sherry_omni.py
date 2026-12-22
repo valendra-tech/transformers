@@ -152,6 +152,10 @@ def test_cached_acoustic_generation(tmp_path):
     }
     model.save_pretrained(tmp_path)
     restored = AutoModelForMultimodalLM.from_pretrained(tmp_path)
+    # S320 was trained with a BF16 encoder, including its nonpersistent RoPE buffer.
+    bf16 = AutoModelForMultimodalLM.from_pretrained(tmp_path, dtype=torch.bfloat16)
+    reference = model.encoder.rotary_emb.inv_freq.bfloat16()
+    torch.testing.assert_close(bf16.encoder.rotary_emb.inv_freq.float(), reference.float(), atol=0, rtol=0)
     ple_ids = []
     with model.model.layers[0].ple.register_forward_pre_hook(lambda module, args: ple_ids.append(args[1].clone())):
         prefill = model(input_ids=ids, **audio, use_cache=True)

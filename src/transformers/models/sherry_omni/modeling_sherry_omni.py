@@ -117,6 +117,9 @@ class SherryOmniForConditionalGeneration(PreTrainedModel, GenerationMixin):
                 ple = layer.ple.ple_embedding
                 ple.ngram_embedding = SherryOmniNgrams(*ple.ngram_embedding.weight.shape, count=text.split_ngram_parts)
         self.encoder = CohereAsrV2Encoder(config.acoustic_config)
+        # Match the S320 encoder cast even when from_pretrained initializes
+        # nonpersistent rotary buffers separately from the checkpoint weights.
+        self.encoder.rotary_emb.to(dtype=self.encoder.dtype)
         for layer in self.encoder.layers:
             for name in ("q_proj", "k_proj", "v_proj", "o_proj"):
                 setattr(
